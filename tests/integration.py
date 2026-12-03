@@ -226,6 +226,11 @@ class ScannerIntegration(unittest.TestCase):
             self.assertTrue(user.GetWindowRect(hwnd, ctypes.byref(bounds)))
             return bounds
 
+        def control_text(hwnd):
+            buf = ctypes.create_unicode_buffer(512)
+            user.SendMessageW(hwnd, 0x0D, len(buf), ctypes.cast(buf, ctypes.c_void_p).value)
+            return buf.value
+
         report = OUT / ('gui-' + self.root.name + '.html')
         startup = subprocess.STARTUPINFO()
         startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
@@ -250,6 +255,15 @@ class ScannerIntegration(unittest.TestCase):
                     self.fail('Native GUI exited before creating controls')
                 time.sleep(0.05)
             self.assertIsNotNone(window, 'Native GUI window did not initialize')
+            title = ctypes.create_unicode_buffer(256)
+            user.GetWindowTextW(window, title, len(title))
+            build_date = re.search(r'\b\d{4}\.\d{2}\.\d{2}\b', title.value)
+            self.assertIsNotNone(build_date, 'Window title must identify the portable build')
+            self.assertIn(build_date.group(), control_text(user.GetDlgItem(window, 117)))
+            stages = [user.GetDlgItem(window, i) for i in (120, 121, 122, 123)]
+            for stage, expected in zip(stages, ('准备扫描', '读取文件', '统计大小', '写入报告')):
+                self.assertTrue(stage)
+                self.assertIn(expected, control_text(stage))
             root_control = user.GetDlgItem(window, 101)
             output_control = user.GetDlgItem(window, 106)
             browse_control = user.GetDlgItem(window, 102)
@@ -301,6 +315,7 @@ class ScannerIntegration(unittest.TestCase):
             self.assertTrue(report.exists(), 'GUI start button did not generate report')
             self.assertTrue(user.IsWindowEnabled(user.GetDlgItem(window, 110)))
             self.assertTrue(user.IsWindowEnabled(user.GetDlgItem(window, 115)))
+            self.assertIn('报告已生成', control_text(stages[-1]))
             self.assertEqual(len(read_report(report)['nodes']), 1)
             user.SendMessageW(status_control, 0x0D, len(buffer), ctypes.cast(buffer, ctypes.c_void_p).value)
             self.assertIn('总耗时', buffer.value)

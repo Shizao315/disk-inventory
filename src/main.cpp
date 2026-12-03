@@ -39,13 +39,18 @@ static bool running=false;
 static std::atomic<uint64_t> progressFiles{0},progressDirs{0},progressBytes{0};
 static ULONGLONG scanStartTick=0;
 static HWND mainWindow,rootEdit,outEdit,hiddenCheck,statusText,cancelButton,openButton,adminButton;
-static HFONT uiFont;
+static HFONT uiFont, headingFont, sectionFont, smallFont, actionFont;
+static bool highContrast=false;
+static int visibleStage=0;
+enum class StageResult { active, complete, partial, failed };
+static StageResult stageResult=StageResult::active;
+static int failedStage=0;
 static std::wstring lastOutput;
 static Options activeOptions;
 static std::string lastFailure;
 static constexpr DWORD windowStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-static constexpr int minClientWidth = 650;
-static constexpr int minClientHeight = 390;
+static constexpr int minClientWidth = 552;
+static constexpr int minClientHeight = 362;
 static UINT uiDpi = USER_DEFAULT_SCREEN_DPI;
 
 static int uiPixels(int units) {
@@ -56,6 +61,13 @@ static constexpr int rootLabelId = 113;
 static constexpr int outputLabelId = 114;
 static constexpr int reportFolderId = 115;
 static constexpr int clearRootsId = 116;
+static constexpr int buildId=117, subtitleId=118, rootHintId=119, firstStageId=120;
+static const wchar_t* const stageNames[]={L"准备扫描",L"读取文件",L"统计大小",L"写入报告"};
+static int scanStage(ScanPhase value) {
+ if(value==ScanPhase::summarizing)return 2;
+ if(value==ScanPhase::writing)return 3;
+ return 1;
+}
 
 static bool stopRequested() {
  return phase.load(std::memory_order_relaxed) == ScanPhase::stopping;
@@ -313,7 +325,7 @@ static DWORD WINAPI scanThread(void*){
   partial=inv.cancelled;
   lastOutput=saveReport(inv,activeOptions,true);
   lastFailure.clear();
- }catch(const std::exception& e){lastFailure=e.what();}
+ }catch(const std::exception& e){failedStage=scanStage(phase.load());lastFailure=e.what();}
  phase.store(ScanPhase::finished,std::memory_order_release);
  PostMessageW(mainWindow,WM_APP+1,partial,0);
  return 0;
@@ -354,46 +366,180 @@ static void appendScanFolders(const std::vector<std::wstring>& paths) {
  }
 }
 
-static void layoutWindow(HWND window) {
- RECT client{};
- GetClientRect(window, &client);
- const int width = client.right;
- const int height = client.bottom;
- const int margin = uiPixels(20);
- const int right = width - margin;
- const int sideButtonWidth = uiPixels(166);
- const int sideButtonX = right - sideButtonWidth;
- const int editWidth = sideButtonX - margin - uiPixels(12);
- const int pathsY = uiPixels(84);
- const int statusY = height - uiPixels(64);
- const int actionsY = statusY - uiPixels(49);
- const int outputY = actionsY - uiPixels(48);
- const int optionsY = outputY - uiPixels(65);
- const int pathsHeight = optionsY - pathsY - uiPixels(10);
+static COLORREF color(COLORREF ordinary, int system) {
+ return highContrast ? GetSysColor(system) : ordinary;
+}
+static COLORREF ink() { return color(RGB(27,48,64), COLOR_WINDOWTEXT); }
+static COLORREF paper() { return color(RGB(255,255,255), COLOR_WINDOW); }
+static COLORREF headerColor() { return color(RGB(24,53,70), COLOR_WINDOW); }
+static COLORREF mutedInk() { return color(RGB(69,89,104), COLOR_WINDOWTEXT); }
+static COLORREF railColor() { return color(RGB(240,245,247), COLOR_WINDOW); }
+static COLORREF accent() { return color(RGB(10,102,90), COLOR_HIGHLIGHT); }
 
- auto place = [window](int id, int x, int y, int w, int h) {
-  SetWindowPos(GetDlgItem(window, id), nullptr, x, y, w, h,
-               SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+static void setUiFonts(HWND h) {
+ auto make=[](int size,int weight) {
+  return CreateFontW(-uiPixels(size),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+      OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
  };
- place(titleId, margin, uiPixels(16), right - margin, uiPixels(30));
- place(rootLabelId, margin, uiPixels(51), editWidth, uiPixels(30));
- place(clearRootsId, sideButtonX, uiPixels(46), sideButtonWidth, uiPixels(32));
- place(101, margin, pathsY, editWidth, pathsHeight);
- place(102, sideButtonX, pathsY, sideButtonWidth, uiPixels(35));
- place(103, sideButtonX, pathsY + uiPixels(41), sideButtonWidth, uiPixels(35));
- place(104, margin, optionsY, uiPixels(310), uiPixels(34));
- place(105, right - uiPixels(206), optionsY, uiPixels(206), uiPixels(34));
- place(outputLabelId, margin, outputY - uiPixels(29), right - margin, uiPixels(27));
- place(106, margin, outputY + uiPixels(1), editWidth, uiPixels(34));
- place(107, sideButtonX, outputY, sideButtonWidth, uiPixels(36));
- place(108, margin, actionsY, uiPixels(212), uiPixels(40));
- place(109, margin + uiPixels(224), actionsY, uiPixels(110), uiPixels(40));
- place(110, margin + uiPixels(346), actionsY, uiPixels(110), uiPixels(40));
- place(reportFolderId, margin + uiPixels(468), actionsY, uiPixels(142), uiPixels(40));
- place(111, margin, statusY, right - margin, uiPixels(52));
-
- // Erase the old positions as well as repainting the controls at their new positions.
- RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+ HFONT old[]={uiFont, headingFont, sectionFont, smallFont, actionFont};
+ uiFont=make(20,FW_NORMAL);
+ headingFont=make(28,FW_SEMIBOLD);
+ sectionFont=make(18,FW_SEMIBOLD);
+ smallFont=make(15,FW_NORMAL);
+ actionFont=make(16,FW_NORMAL);
+ for(int id=101;id<firstStageId+4;++id) {
+  HWND child=GetDlgItem(h,id);
+  if(!child)continue;
+  HFONT font=actionFont;
+  if(id==101 || id==106)font=uiFont;
+  if(id==titleId)font=headingFont;
+  if(id==rootLabelId || id==outputLabelId)font=sectionFont;
+  if(id==111 || id==buildId || id==subtitleId || id==rootHintId)font=smallFont;
+  SendMessageW(child,WM_SETFONT,(WPARAM)font,FALSE);
+ }
+ for(HFONT font:old)if(font)DeleteObject(font);
+}
+static void readContrastSetting() {
+ HIGHCONTRASTW setting{};
+ setting.cbSize=sizeof(setting);
+ highContrast=SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(setting),&setting,0)
+     && (setting.dwFlags&HCF_HIGHCONTRASTON);
+}
+static void fillColor(HDC dc,const RECT& area,COLORREF shade) {
+ SetDCBrushColor(dc,shade);
+ FillRect(dc,&area,(HBRUSH)GetStockObject(DC_BRUSH));
+}
+struct WindowBands {
+ int margin,headerBottom,railBottom;
+};
+static WindowBands bands(int h) {
+ const bool compact=h<uiPixels(465);
+ return {uiPixels(compact?16:24),uiPixels(compact?56:76),uiPixels(compact?91:122)};
+}
+static void drawWindowBackground(HWND window,HDC dc) {
+ RECT client{};GetClientRect(window,&client);
+ const auto b=bands(client.bottom);
+ fillColor(dc,client,paper());
+ fillColor(dc,{0,0,client.right,b.headerBottom},headerColor());
+ fillColor(dc,{0,b.headerBottom,client.right,b.railBottom},railColor());
+ for(int i=0;i<4;++i) {
+  int remaining=client.right-2*b.margin;
+  int left=b.margin+i*remaining/4, right=b.margin+(i+1)*remaining/4-uiPixels(4);
+  COLORREF mark=color(RGB(200,211,217),COLOR_GRAYTEXT);
+  if(i<=visibleStage)mark=accent();
+  if(i==visibleStage && stageResult==StageResult::failed)mark=color(RGB(163,52,42),COLOR_HIGHLIGHT);
+  fillColor(dc,{left,b.railBottom-uiPixels(4),right,b.railBottom},mark);
+ }
+}
+static void setStage(int index,StageResult result=StageResult::active) {
+ if(index==visibleStage && result==stageResult)return;
+ visibleStage=index;stageResult=result;
+ for(int i=0;i<4;++i) {
+  const wchar_t* label=stageNames[i];
+  if(i==index) {
+   if(result==StageResult::complete)label=L"报告已生成";
+   else if(result==StageResult::partial)label=L"部分报告已保存";
+   else if(result==StageResult::failed)label=L"扫描失败";
+   else if(i==1)label=L"正在读取";
+   else if(i==2)label=L"正在统计";
+   else if(i==3)label=L"正在写入";
+  }
+  SetWindowTextW(GetDlgItem(mainWindow,firstStageId+i),label);
+ }
+ RECT client{};GetClientRect(mainWindow,&client);
+ const auto b=bands(client.bottom);
+ RECT rail{0,b.headerBottom,client.right,b.railBottom};
+ RedrawWindow(mainWindow,&rail,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
+}
+static void layoutWindow(HWND window) {
+ RECT client{};GetClientRect(window,&client);
+ const int width=client.right,height=client.bottom;
+ const auto b=bands(height);
+ const bool compact=height<uiPixels(465);
+ const int margin=b.margin,right=width-margin,usable=right-margin;
+ const int sideWidth=uiPixels(132),sideX=right-sideWidth;
+ const int fieldWidth=sideX-margin-uiPixels(10);
+ const int buttonH=uiPixels(compact?28:34);
+ const int statusY=height-uiPixels(compact?36:48);
+ const int actionsY=statusY-uiPixels(compact?40:48);
+ const int outputY=actionsY-uiPixels(compact?38:48);
+ const int optionsY=outputY-uiPixels(compact?57:69);
+ const int rootLabelY=b.railBottom+uiPixels(compact?6:14);
+ const int pathsY=rootLabelY+uiPixels(compact?26:31);
+ auto place=[window](int id,int x,int y,int w,int h) {
+  SetWindowPos(GetDlgItem(window,id),nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW);
+ };
+ place(titleId,margin,uiPixels(compact?2:7),usable-uiPixels(145),uiPixels(compact?31:37));
+ place(subtitleId,margin,b.headerBottom-uiPixels(compact?23:29),usable,uiPixels(22));
+ place(buildId,right-uiPixels(142),uiPixels(compact?8:13),uiPixels(142),uiPixels(25));
+ for(int i=0;i<4;++i) {
+  const int start=margin+i*usable/4;
+  place(firstStageId+i,start,b.headerBottom,margin+(i+1)*usable/4-start-uiPixels(4),b.railBottom-b.headerBottom-uiPixels(4));
+ }
+ place(rootLabelId,margin,rootLabelY,uiPixels(87),uiPixels(25));
+ place(rootHintId,margin+uiPixels(92),rootLabelY,fieldWidth-uiPixels(92),uiPixels(25));
+ place(clearRootsId,sideX,rootLabelY,sideWidth,uiPixels(24));
+ place(101,margin,pathsY,fieldWidth,optionsY-pathsY-uiPixels(6));
+ place(102,sideX,pathsY,sideWidth,buttonH);
+ place(103,sideX,pathsY+buttonH+uiPixels(4),sideWidth,buttonH);
+ place(104,margin,optionsY,uiPixels(237),buttonH);
+ place(105,sideX,optionsY,sideWidth,buttonH);
+ place(outputLabelId,margin,outputY-uiPixels(26),usable,uiPixels(24));
+ place(106,margin,outputY,fieldWidth,uiPixels(compact?30:34));
+ place(107,sideX,outputY,sideWidth,uiPixels(compact?30:34));
+ const int actionH=uiPixels(compact?33:39), gap=uiPixels(8);
+ place(108,margin,actionsY,uiPixels(119),actionH);
+ place(109,margin+uiPixels(119)+gap,actionsY,uiPixels(86),actionH);
+ place(110,right-uiPixels(218)-gap,actionsY,uiPixels(95),actionH);
+ place(reportFolderId,right-uiPixels(123),actionsY,uiPixels(123),actionH);
+ place(111,margin,statusY,usable,height-statusY-uiPixels(3));
+ RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_FRAME|RDW_ALLCHILDREN);
+}
+static HBRUSH labelColors(HDC dc,HWND child) {
+ const int id=GetDlgCtrlID(child);
+ COLORREF bg=paper(),fg=ink();
+ if(id==titleId || id==subtitleId || id==buildId) {
+  bg=headerColor();
+  fg=id==titleId?color(RGB(255,255,255),COLOR_WINDOWTEXT):color(RGB(211,232,236),COLOR_WINDOWTEXT);
+ } else if(id>=firstStageId && id<firstStageId+4) {
+  bg=railColor();
+  fg=id==firstStageId+visibleStage?color(RGB(9,90,80),COLOR_WINDOWTEXT):mutedInk();
+  if(id==firstStageId+visibleStage && stageResult==StageResult::failed)fg=color(RGB(152,44,34),COLOR_WINDOWTEXT);
+ } else if(id==rootHintId || id==111)fg=mutedInk();
+ SetTextColor(dc,fg);SetBkColor(dc,bg);SetDCBrushColor(dc,bg);
+ return (HBRUSH)GetStockObject(DC_BRUSH);
+}
+static void drawAction(const DRAWITEMSTRUCT& item) {
+ const int id=item.CtlID;
+ const bool disabled=(item.itemState&ODS_DISABLED)!=0;
+ const bool pressed=(item.itemState&ODS_SELECTED)!=0;
+ const bool primary=id==(IsWindowEnabled(openButton)?110:108);
+ const bool link=id==clearRootsId;
+ COLORREF bg=paper(),fg=ink(),border=color(RGB(151,171,181),COLOR_WINDOWTEXT);
+ if(disabled) {
+  bg=color(RGB(244,246,247),COLOR_WINDOW);fg=color(RGB(100,112,120),COLOR_GRAYTEXT);
+  border=color(RGB(211,219,223),COLOR_GRAYTEXT);
+ } else if(primary) {
+  bg=pressed?color(RGB(7,75,66),COLOR_HIGHLIGHT):accent();
+  fg=color(RGB(255,255,255),COLOR_HIGHLIGHTTEXT);border=bg;
+ } else if(pressed) {
+  bg=color(RGB(221,237,236),COLOR_HIGHLIGHT);fg=color(RGB(19,68,63),COLOR_HIGHLIGHTTEXT);
+ } else if(link)fg=color(RGB(16,100,90),COLOR_WINDOWTEXT);
+ RECT r=item.rcItem;
+ fillColor(item.hDC,r,bg);
+ if(!link) {
+  SetDCBrushColor(item.hDC,border);
+  FrameRect(item.hDC,&r,(HBRUSH)GetStockObject(DC_BRUSH));
+ }
+ wchar_t label[80]{};GetWindowTextW(item.hwndItem,label,80);
+ SetBkMode(item.hDC,TRANSPARENT);SetTextColor(item.hDC,fg);
+ auto old=SelectObject(item.hDC,actionFont);
+ DrawTextW(item.hDC,label,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+ SelectObject(item.hDC,old);
+ if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) {
+  InflateRect(&r,-uiPixels(4),-uiPixels(4));
+  DrawFocusRect(item.hDC,&r);
+ }
 }
 
 static void setScanControls(HWND window, bool busy, bool reportAvailable) {
@@ -404,9 +550,8 @@ static void setScanControls(HWND window, bool busy, bool reportAvailable) {
  EnableWindow(cancelButton, busy);
  EnableWindow(openButton, !busy && reportAvailable);
  EnableWindow(GetDlgItem(window, reportFolderId), !busy && reportAvailable);
- const bool emphasizeOpen=!busy && reportAvailable;
- SendMessageW(GetDlgItem(window,108),BM_SETSTYLE,emphasizeOpen?BS_PUSHBUTTON:BS_DEFPUSHBUTTON,TRUE);
- SendMessageW(openButton,BM_SETSTYLE,emphasizeOpen?BS_DEFPUSHBUTTON:BS_PUSHBUTTON,TRUE);
+ InvalidateRect(GetDlgItem(window,108),nullptr,TRUE);
+ InvalidateRect(openButton,nullptr,TRUE);
  DragAcceptFiles(window, !busy);
 }
 
@@ -432,6 +577,7 @@ static void showProgress() {
   case ScanPhase::finished:
    return;
  }
+ setStage(scanStage(current));
  EnableWindow(cancelButton,current==ScanPhase::reading);
  text+=L"  ·  已用 "+std::to_wstring((GetTickCount64()-scanStartTick)/1000)+L" 秒";
  SetWindowTextW(statusText,text.c_str());
@@ -444,31 +590,58 @@ static void requestStopReading() {
 }
 
 static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
- if(msg==WM_CREATE){mainWindow=h;uiFont=CreateFontW(-uiPixels(20),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
-  control(L"STATIC", L"磁盘文件清单  0.1 测试版", 0, titleId);
-  control(L"STATIC", L"扫描路径（每行一个，也可拖入文件夹）", 0, rootLabelId);
-  control(L"BUTTON", L"清空路径", WS_TABSTOP, clearRootsId);
-  rootEdit = control(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 101);
-  control(L"BUTTON", L"添加文件夹…", WS_TABSTOP, 102);
-  control(L"BUTTON", L"全部本地磁盘", WS_TABSTOP, 103);
+ if(msg==WM_CREATE){mainWindow=h;readContrastSetting();
+  control(L"STATIC", L"磁盘文件清单", SS_CENTERIMAGE, titleId);
+  control(L"STATIC", L"构建 2026.12.03", SS_RIGHT|SS_CENTERIMAGE, buildId);
+  control(L"STATIC", L"扫描文件与文件夹，生成可搜索的离线报告", SS_CENTERIMAGE, subtitleId);
+  for(int i=0;i<4;++i)control(L"STATIC",stageNames[i],SS_CENTER|SS_CENTERIMAGE,firstStageId+i);
+  control(L"STATIC", L"扫描范围", SS_CENTERIMAGE, rootLabelId);
+  control(L"STATIC", L"每行一个路径，也可拖入文件夹", SS_CENTERIMAGE|SS_ENDELLIPSIS, rootHintId);
+  control(L"BUTTON", L"清空路径", WS_TABSTOP|BS_OWNERDRAW, clearRootsId);
+  rootEdit = control(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP, 101);
+  control(L"BUTTON", L"添加文件夹…", WS_TABSTOP|BS_OWNERDRAW, 102);
+  control(L"BUTTON", L"全部本地磁盘", WS_TABSTOP|BS_OWNERDRAW, 103);
   hiddenCheck = control(L"BUTTON", L"包含隐藏文件和文件夹", BS_AUTOCHECKBOX | WS_TABSTOP, 104);
-  adminButton = control(L"BUTTON", isAdmin() ? L"当前已是管理员" : L"以管理员重启…", WS_TABSTOP, 105);
+  adminButton = control(L"BUTTON", isAdmin() ? L"当前已是管理员" : L"以管理员重启…", WS_TABSTOP|BS_OWNERDRAW, 105);
   if(isAdmin()) EnableWindow(adminButton, FALSE);
-  control(L"STATIC", L"离线 HTML 输出位置", 0, outputLabelId);
+  control(L"STATIC", L"报告保存位置", SS_CENTERIMAGE, outputLabelId);
   outEdit = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 106);
-  control(L"BUTTON", L"另存为…", WS_TABSTOP, 107);
-  control(L"BUTTON", L"开始扫描并生成报告", WS_TABSTOP | BS_DEFPUSHBUTTON, 108);
-  cancelButton = control(L"BUTTON", L"取消扫描", WS_TABSTOP, 109);
-  openButton = control(L"BUTTON", L"打开报告", WS_TABSTOP, 110);
-  HWND reportFolder = control(L"BUTTON", L"打开报告目录", WS_TABSTOP, reportFolderId);
+  control(L"BUTTON", L"另存为…", WS_TABSTOP|BS_OWNERDRAW, 107);
+  control(L"BUTTON", L"开始扫描", WS_TABSTOP|BS_OWNERDRAW, 108);
+  cancelButton = control(L"BUTTON", L"取消扫描", WS_TABSTOP|BS_OWNERDRAW, 109);
+  openButton = control(L"BUTTON", L"打开报告", WS_TABSTOP|BS_OWNERDRAW, 110);
+  HWND reportFolder = control(L"BUTTON", L"打开报告目录", WS_TABSTOP|BS_OWNERDRAW, reportFolderId);
   EnableWindow(cancelButton, FALSE);
   EnableWindow(openButton, FALSE);
   EnableWindow(reportFolder, FALSE);
-  statusText = control(L"STATIC", L"请选择路径。仅采集元数据，不读取文件正文。", 0, 111);
+  statusText = control(L"STATIC", L"选择文件夹或本地磁盘，即可开始扫描。", SS_NOPREFIX, 111);
+  setUiFonts(h);
   layoutWindow(h);
   DragAcceptFiles(h, TRUE);
   SetTimer(h, 1, 250, nullptr);
   return 0;
+ }
+ if(msg==WM_DRAWITEM) {drawAction(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));return TRUE;}
+ if(msg==WM_CTLCOLORSTATIC || msg==WM_CTLCOLORBTN)
+  return reinterpret_cast<LRESULT>(labelColors(reinterpret_cast<HDC>(wp),reinterpret_cast<HWND>(lp)));
+ if(msg==WM_ERASEBKGND) {drawWindowBackground(h,reinterpret_cast<HDC>(wp));return 1;}
+ if(msg==WM_PAINT) {
+  PAINTSTRUCT paint{};HDC dc=BeginPaint(h,&paint);
+  drawWindowBackground(h,dc);EndPaint(h,&paint);return 0;
+ }
+ if(msg==WM_PRINTCLIENT) {drawWindowBackground(h,reinterpret_cast<HDC>(wp));return 0;}
+ if(msg==WM_SETTINGCHANGE || msg==WM_SYSCOLORCHANGE) {
+  readContrastSetting();RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
+ }
+ if(msg==DM_GETDEFID) {
+  const int id=IsWindowEnabled(openButton)?110:108;
+  return IsWindowEnabled(GetDlgItem(h,id))?MAKELRESULT(id,DC_HASDEFID):0;
+ }
+ if(msg==WM_DPICHANGED) {
+  uiDpi=HIWORD(wp);setUiFonts(h);
+  const RECT& area=*reinterpret_cast<RECT*>(lp);
+  SetWindowPos(h,nullptr,area.left,area.top,area.right-area.left,area.bottom-area.top,SWP_NOZORDER|SWP_NOACTIVATE);
+  layoutWindow(h);return 0;
  }
  if(msg == WM_GETMINMAXINFO) {
   RECT minimum{0, 0, uiPixels(minClientWidth), uiPixels(minClientHeight)};
@@ -512,6 +685,7 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   running=false;
   setScanControls(h, false, lastFailure.empty());
   if(lastFailure.empty()) {
+   setStage(3,wp?StageResult::partial:StageResult::complete);
    const bool alternate = !equalPath(lastOutput, activeOptions.output);
    if(alternate) SetWindowTextW(outEdit, lastOutput.c_str());
    const std::wstring saved=wp ? L"已保存取消前的部分报告" : L"报告已生成";
@@ -522,7 +696,8 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
        (alternate ? L"，已改名另存：" : L"：")+lastOutput).c_str());
    if(GetActiveWindow()==h) SetFocus(openButton);
   } else {
-   SetWindowTextW(statusText, L"生成失败；详细信息见提示。");
+   setStage(failedStage,StageResult::failed);
+   SetWindowTextW(statusText, L"生成失败，详细信息见提示。");
    MessageBoxW(h, wide(lastFailure).c_str(), L"扫描或写入失败", MB_OK | MB_ICONERROR);
   }
   return 0;
@@ -593,6 +768,8 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     }
     CloseHandle(worker);
    } catch(const std::exception& e) {
+    setStage(0,StageResult::failed);
+    SetWindowTextW(statusText,L"无法开始扫描，请检查扫描范围和报告保存位置。");
     MessageBoxW(h, wide(e.what()).c_str(), L"无法开始", MB_OK | MB_ICONERROR);
    }
   }
@@ -606,7 +783,7 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   return 0;
  }
  if(msg==WM_CLOSE){if(running){requestStopReading();return 0;}DestroyWindow(h);return 0;}
- if(msg==WM_DESTROY){KillTimer(h,1);if(uiFont)DeleteObject(uiFont);PostQuitMessage(0);return 0;}return DefWindowProcW(h,msg,wp,lp);
+ if(msg==WM_DESTROY){KillTimer(h,1);for(HFONT font:{uiFont,headingFont,sectionFont,smallFont,actionFont})if(font)DeleteObject(font);PostQuitMessage(0);return 0;}return DefWindowProcW(h,msg,wp,lp);
 }
 static void logLine(const std::wstring&s){HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);if(h&&h!=INVALID_HANDLE_VALUE){DWORD n;auto a=utf8(s+L"\r\n");WriteFile(h,a.data(),(DWORD)a.size(),&n,nullptr);}}
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show){
@@ -617,15 +794,24 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show){
   if(o.output.empty()) o.output=defaultOutput(gui);
   if(!gui){AttachConsole(ATTACH_PARENT_PROCESS);cleanOptions(o);auto inv=scan(o);saveReport(inv,o);logLine(L"Report: "+o.output+L"; files="+std::to_wstring(inv.files)+L"; directories="+std::to_wstring(inv.folders));return inv.cancelled?3:inv.errors?2:0;}
   CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
-  SetProcessDPIAware();
-  if(HDC screen = GetDC(nullptr)) {
+  auto user32=GetModuleHandleW(L"user32.dll");
+  const auto setDpiMode=reinterpret_cast<BOOL(WINAPI*)(HANDLE)>(GetProcAddress(user32,"SetProcessDpiAwarenessContext"));
+  if(!setDpiMode || !setDpiMode(reinterpret_cast<HANDLE>(-4)))SetProcessDPIAware();
+  const auto systemDpi=reinterpret_cast<UINT(WINAPI*)()>(GetProcAddress(user32,"GetDpiForSystem"));
+  if(systemDpi)uiDpi=systemDpi();
+  else if(HDC screen = GetDC(nullptr)) {
    uiDpi = GetDeviceCaps(screen, LOGPIXELSX);
    ReleaseDC(nullptr, screen);
   }
   WNDCLASSW wc{};wc.lpfnWndProc=windowProc;wc.hInstance=instance;wc.lpszClassName=L"DiskInventoryWindow";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&wc);
-  RECT initial{0, 0, uiPixels(790), uiPixels(430)};
+  RECT initial{0, 0, uiPixels(788), uiPixels(504)};
   AdjustWindowRectEx(&initial, windowStyle, FALSE, 0);
-  HWND win=CreateWindowExW(0,wc.lpszClassName,L"磁盘文件清单 · 离线 HTML 扫描器",windowStyle,CW_USEDEFAULT,CW_USEDEFAULT,initial.right-initial.left,initial.bottom-initial.top,nullptr,nullptr,instance,nullptr);
+  RECT work{};SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+  const int width=std::min(initial.right-initial.left,work.right-work.left);
+  const int height=std::min(initial.bottom-initial.top,work.bottom-work.top);
+  HWND win=CreateWindowExW(0,wc.lpszClassName,L"磁盘文件清单 · 2026.12.03",windowStyle,
+      work.left+(work.right-work.left-width)/2,work.top+(work.bottom-work.top-height)/2,
+      width,height,nullptr,nullptr,instance,nullptr);
   if(!win)throw std::runtime_error("Cannot create window");if(!o.roots.empty()){std::wstring roots;for(auto&r:o.roots){if(!roots.empty())roots+=L"\r\n";roots+=r;}SetWindowTextW(rootEdit,roots.c_str());}SetWindowTextW(outEdit,o.output.c_str());if(o.hidden)SendMessageW(hiddenCheck,BM_SETCHECK,BST_CHECKED,0);ShowWindow(win,show);MSG msg;while(GetMessageW(&msg,nullptr,0,0)>0){if(!IsDialogMessageW(win,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}CoUninitialize();return 0;
  }catch(const std::exception&e){if(argv)LocalFree(argv);AttachConsole(ATTACH_PARENT_PROCESS);logLine(L"Error: "+wide(e.what()));if(gui)MessageBoxW(nullptr,wide(e.what()).c_str(),L"错误",MB_OK|MB_ICONERROR);return 1;}
 }
