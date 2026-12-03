@@ -24,6 +24,7 @@ static const wchar_t* VERSION=L"0.1.0-test";
 struct Options { std::vector<std::wstring> roots; std::wstring output; bool hidden=false; std::wstring engine=L"auto"; };
 struct Node {
  int parent=-1; std::wstring name; bool dir=false,known=true; uint64_t bytes=0;
+ bool enumerated=false,hasSubtotal=false;
  uint64_t created=0,modified=0; DWORD attrs=0,error=0; std::string state="ok";
 };
 struct Inventory {
@@ -32,8 +33,11 @@ struct Inventory {
  uint64_t files=0,folders=0,errors=0,skipped=0,hiddenSkipped=0;
  bool cancelled=false; double seconds=0; std::wstring started,finished;
 };
-static std::atomic<bool> cancelScan{false},running{false};
-static std::atomic<uint64_t> progressFiles{0},progressDirs{0};
+enum class ScanPhase { reading, stopping, summarizing, writing, finished };
+static std::atomic<ScanPhase> phase{ScanPhase::reading};
+static bool running=false;
+static std::atomic<uint64_t> progressFiles{0},progressDirs{0},progressBytes{0};
+static ULONGLONG scanStartTick=0;
 static HWND mainWindow,rootEdit,outEdit,hiddenCheck,statusText,cancelButton,openButton,adminButton;
 static HFONT uiFont;
 static std::wstring lastOutput;
@@ -52,6 +56,14 @@ static constexpr int rootLabelId = 113;
 static constexpr int outputLabelId = 114;
 static constexpr int reportFolderId = 115;
 static constexpr int clearRootsId = 116;
+
+static bool stopRequested() {
+ return phase.load(std::memory_order_relaxed) == ScanPhase::stopping;
+}
+
+static void notifyPhaseChanged() {
+ if(mainWindow) PostMessageW(mainWindow, WM_APP + 2, 0, 0);
+}
 
 static std::string utf8(const std::wstring& s) {
  if(s.empty())return {}; int n=WideCharToMultiByte(CP_UTF8,0,s.data(),(int)s.size(),nullptr,0,nullptr,nullptr);
@@ -85,7 +97,15 @@ static std::string json(const std::wstring& text){
  std::string s=utf8(text),r="\"";for(unsigned char c:s){switch(c){case '"':r+="\\\"";break;case '\\':r+="\\\\";break;case '\n':r+="\\n";break;case '\r':r+="\\r";break;case '\t':r+="\\t";break;case '<':r+="\\u003c";break;case '>':r+="\\u003e";break;case '&':r+="\\u0026";break;default:if(c<32){char b[7];snprintf(b,sizeof(b),"\\u%04x",c);r+=b;}else r+=char(c);}}return r+'"';
 }
 static std::string js(const std::string& s){return json(wide(s));}
-static void writeAll(HANDLE f,const char* p,size_t count){while(count){DWORD written=0,take=DWORD(std::min<size_t>(count,1024*1024));if(!WriteFile(f,p,take,&written,nullptr)||written!=take)throw std::runtime_error("Cannot write report: "+utf8(errorText(GetLastError())));p+=written;count-=written;}}
+static void writeAll(HANDLE f,const char* p,size_t count){
+ while(count){
+  DWORD written=0,take=DWORD(std::min<size_t>(count,1024*1024));
+  if(!WriteFile(f,p,take,&written,nullptr)||written!=take)throw std::runtime_error("Cannot write report: "+utf8(errorText(GetLastError())));
+  progressBytes.fetch_add(written, std::memory_order_relaxed);
+  p+=written;
+  count-=written;
+ }
+}
 static void writeAll(HANDLE f,const std::string& s){writeAll(f,s.data(),s.size());}
 static int addNode(Inventory& inv,Node node,const std::wstring& path){int id=(int)inv.nodes.size();if(id==INT_MAX)throw std::runtime_error("Too many records");if(node.dir){inv.folders++;progressDirs=inv.folders;}else{inv.files++;progressFiles=inv.files;}inv.dirs.push_back(node.dir?path:L"");inv.nodes.push_back(std::move(node));return id;}
 static bool excludedOutput(const std::wstring& path,const Options& o){return equalPath(path,o.output)||equalPath(path,o.output+L".tmp");}
@@ -103,10 +123,15 @@ static void enumerateDirectory(Inventory& inv,int id,const Options& o,std::unord
  WIN32_FIND_DATAW f{};std::wstring pattern=join(extended(path),L"*");
  HANDLE h=FindFirstFileExW(pattern.c_str(),FindExInfoBasic,&f,FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
  if(h==INVALID_HANDLE_VALUE&&GetLastError()==ERROR_INVALID_PARAMETER)h=FindFirstFileExW(pattern.c_str(),FindExInfoBasic,&f,FindExSearchNameMatch,nullptr,0);
- if(h==INVALID_HANDLE_VALUE){DWORD e=GetLastError();if(e!=ERROR_FILE_NOT_FOUND){inv.nodes[id].error=e;inv.nodes[id].state="unreadable";inv.errors++;}return;}
- DWORD endError=ERROR_NO_MORE_FILES;
+ if(h==INVALID_HANDLE_VALUE){
+  const DWORD e=GetLastError();
+  if(e==ERROR_FILE_NOT_FOUND) inv.nodes[id].enumerated=true;
+  else {inv.nodes[id].error=e;inv.nodes[id].state="unreadable";inv.errors++;}
+  return;
+ }
+ DWORD endError=ERROR_SUCCESS;
  do{
-  if(cancelScan.load())break;
+  if(stopRequested())break;
   std::wstring name=f.cFileName;if(name==L"."||name==L"..")continue;
   const std::wstring full=join(path,name);if(excludedOutput(full,o))continue;
   if(!o.hidden&&(f.dwFileAttributes&FILE_ATTRIBUTE_HIDDEN)){inv.hiddenSkipped++;continue;}
@@ -116,7 +141,9 @@ static void enumerateDirectory(Inventory& inv,int id,const Options& o,std::unord
   else setMetadata(inv.nodes[found],f);
   if(linkDirectory(f.dwFileAttributes,f.dwReserved0)){inv.nodes[found].state="link_not_followed";inv.skipped++;}
  }while(FindNextFileW(h,&f)||(endError=GetLastError(),false));
- FindClose(h);if(!cancelScan.load()&&endError!=ERROR_NO_MORE_FILES){inv.nodes[id].error=endError;inv.nodes[id].state="enumeration_incomplete";inv.errors++;}
+ FindClose(h);
+ if(endError==ERROR_NO_MORE_FILES) inv.nodes[id].enumerated=true;
+ else if(endError!=ERROR_SUCCESS){inv.nodes[id].error=endError;inv.nodes[id].state="enumeration_incomplete";inv.errors++;}
 }
 
 struct MftRecord {uint64_t frn,parent;DWORD attrs;std::wstring name;};
@@ -125,7 +152,7 @@ static bool readMft(const std::wstring& root,std::vector<MftRecord>& records,std
  if(h==INVALID_HANDLE_VALUE){reason="MFT volume access: "+utf8(errorText(GetLastError()));return false;}
  struct EnumInput{uint64_t start;int64_t low,high;} input{0,0,INT64_MAX};
  std::vector<unsigned char> buffer(1024*1024);bool ok=true;
- while(!cancelScan.load()){
+ while(!stopRequested()){
   DWORD got=0;if(!DeviceIoControl(h,FSCTL_ENUM_USN_DATA,&input,sizeof(input),buffer.data(),(DWORD)buffer.size(),&got,nullptr)){
    DWORD e=GetLastError();if(e!=ERROR_HANDLE_EOF){reason="MFT enumeration: "+utf8(errorText(e));ok=false;}break;
   }
@@ -144,7 +171,7 @@ static bool readMft(const std::wstring& root,std::vector<MftRecord>& records,std
 }
 static bool scanMft(Inventory& inv,const Options& o,const std::wstring& root,std::string& reason){
  std::vector<MftRecord> records;if(!readMft(root,records,reason))return false;
- if(cancelScan.load())return true;
+ if(stopRequested())return true;
  std::unordered_map<uint64_t,size_t> index;index.reserve(records.size());for(size_t i=0;i<records.size();i++)index[records[i].frn]=i;
  // Low 48 bits are the MFT record number; record 5 is the volume root.
  uint64_t rootFrn=0;for(auto&r:records)if((r.frn&0x0000ffffffffffffULL)==5&&(r.attrs&FILE_ATTRIBUTE_DIRECTORY)){rootFrn=r.frn;break;}
@@ -168,11 +195,11 @@ static bool scanMft(Inventory& inv,const Options& o,const std::wstring& root,std
   }
   int id=addNode(inv,std::move(n),full);ids[r.frn]=id;states[i]=2;return id;
  };
- for(size_t i=0;i<records.size()&&!cancelScan.load();i++)resolve(i,0);
+ for(size_t i=0;i<records.size()&&!stopRequested();i++)resolve(i,0);
  records.clear();index.clear();ids.clear();states.clear();
  std::unordered_map<int,std::unordered_map<std::wstring,int>> children;
  for(size_t i=rootId+1;i<inv.nodes.size();i++)children[inv.nodes[i].parent][inv.nodes[i].name]=(int)i;
- for(size_t i=rootId;i<inv.nodes.size()&&!cancelScan.load();i++)if(inv.nodes[i].dir&&inv.nodes[i].state!="link_not_followed"&&inv.nodes[i].state!="reparse_unverified")enumerateDirectory(inv,(int)i,o,&children[(int)i]);
+ for(size_t i=rootId;i<inv.nodes.size()&&!stopRequested();i++)if(inv.nodes[i].dir&&inv.nodes[i].state!="link_not_followed"&&inv.nodes[i].state!="reparse_unverified")enumerateDirectory(inv,(int)i,o,&children[(int)i]);
  for(size_t i=rootId;i<inv.nodes.size();i++)if(inv.nodes[i].state=="metadata_pending"){inv.nodes[i].state="metadata_unavailable";inv.errors++;}
  return true;
 }
@@ -180,7 +207,7 @@ static void scanDirectory(Inventory& inv,const Options& o,const std::wstring& ro
  Node n;n.dir=true;n.name=root;if(!rootMetadata(root,n)){n.error=GetLastError();n.state="unreadable";inv.errors++;}int first=addNode(inv,std::move(n),root);
  // Selected root junctions are rejected rather than silently traversed.
  if(inv.nodes[first].attrs&FILE_ATTRIBUTE_REPARSE_POINT){WIN32_FIND_DATAW f{};HANDLE h=FindFirstFileW(extended(root).c_str(),&f);if(h!=INVALID_HANDLE_VALUE){FindClose(h);if(linkDirectory(f.dwFileAttributes,f.dwReserved0)){inv.nodes[first].state="link_not_followed";inv.skipped++;return;}}}
- for(size_t i=first;i<inv.nodes.size()&&!cancelScan.load();i++)if(inv.nodes[i].dir&&inv.nodes[i].state!="link_not_followed")enumerateDirectory(inv,(int)i,o);
+ for(size_t i=first;i<inv.nodes.size()&&!stopRequested();i++)if(inv.nodes[i].dir&&inv.nodes[i].state!="link_not_followed")enumerateDirectory(inv,(int)i,o);
 }
 static void cleanOptions(Options& o){
  o.output=normalize(o.output);std::vector<std::wstring> roots;
@@ -193,7 +220,7 @@ static void cleanOptions(Options& o){
 }
 static Inventory scan(Options o){
  cleanOptions(o);Inventory inv;inv.started=timestamp();ULONGLONG start=GetTickCount64();
- for(const auto&root:o.roots){if(cancelScan.load())break;
+ for(const auto&root:o.roots){if(stopRequested())break;
   bool volume=root.size()==3&&root[1]==L':'&&root[2]==L'\\';wchar_t fs[40]{};bool ntfs=volume&&GetVolumeInformationW(root.c_str(),nullptr,0,nullptr,nullptr,nullptr,fs,40)&&_wcsicmp(fs,L"NTFS")==0;
   std::string reason;bool used=false;
   if(o.engine!=L"directory"&&ntfs&&isAdmin())used=scanMft(inv,o,root,reason);
@@ -201,9 +228,26 @@ static Inventory scan(Options o){
   if(!used){if(reason.empty())reason=volume?"No elevated NTFS access; native directory enumeration":"Selected folder: native buffered directory enumeration";inv.notes.push_back(utf8(root)+": "+reason);scanDirectory(inv,o,root);}
   inv.engines.push_back(utf8(root)+": "+(used?"MFT + buffered metadata":"Win32 buffered directory"));
  }
- inv.cancelled=cancelScan.load();
- for(auto&n:inv.nodes)if(n.dir){n.bytes=0;n.known=!inv.cancelled;}
- for(size_t i=inv.nodes.size();i-->0;){auto&n=inv.nodes[i];if(n.parent>=0){auto&p=inv.nodes[n.parent];if(n.dir||n.known)p.bytes+=n.bytes;if(!n.known||n.state!="ok")p.known=false;}}
+ inv.cancelled=phase.exchange(ScanPhase::summarizing)==ScanPhase::stopping;
+ notifyPhaseChanged();
+ for(auto& n:inv.nodes){
+  if(n.dir){
+   n.bytes=0;
+   n.known=n.enumerated && n.state=="ok";
+   n.hasSubtotal=n.enumerated;
+  }
+ }
+ // Children follow their parents in both scan engines.
+ for(size_t i=inv.nodes.size();i-->0;){
+  const auto& child=inv.nodes[i];
+  if(child.parent<0)continue;
+  auto& parent=inv.nodes[child.parent];
+  if(child.dir ? child.hasSubtotal : child.known){
+   parent.bytes+=child.bytes;
+   parent.hasSubtotal=true;
+  }
+  if(!child.known || child.state!="ok")parent.known=false;
+ }
  inv.seconds=(GetTickCount64()-start)/1000.0;inv.finished=timestamp();return inv;
 }
 static std::wstring fullPath(const Inventory& inv,int id){const auto&n=inv.nodes[id];return n.dir?inv.dirs[id]:join(inv.dirs[n.parent],n.name);}
@@ -216,6 +260,8 @@ static std::wstring reportName(const wchar_t* prefix){
  return std::wstring(prefix) + stamp + L"-" + std::to_wstring(GetCurrentProcessId()) + L".html";
 }
 static std::wstring saveReport(const Inventory& inv,const Options& o,bool allowAlternate=false){
+ phase=ScanPhase::writing;
+ notifyPhaseChanged();
  const std::wstring tmp=o.output+L".tmp";HANDLE f=CreateFileW(extended(tmp).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
  if(f==INVALID_HANDLE_VALUE){
   const DWORD error = GetLastError();
@@ -223,15 +269,15 @@ static std::wstring saveReport(const Inventory& inv,const Options& o,bool allowA
  }
  try{
   writeAll(f,REPORT_HEAD,sizeof(REPORT_HEAD)-1);
-  writeAll(f,"{\"version\":\"0.1.0-test\",\"started\":"+json(inv.started)+",\"finished\":"+json(inv.finished)+",\"seconds\":"+std::to_string(inv.seconds)+",\"hidden\":"+(o.hidden?"true":"false")+",\"cancelled\":"+(inv.cancelled?"true":"false")+",\"errors\":"+std::to_string(inv.errors)+",\"skipped\":"+std::to_string(inv.skipped)+",\"hiddenSkipped\":"+std::to_string(inv.hiddenSkipped)+",\"engines\":[");
+  writeAll(f,"{\"version\":\"0.1.0-test\",\"unknownDirectorySizeIsNull\":true,\"started\":"+json(inv.started)+",\"finished\":"+json(inv.finished)+",\"seconds\":"+std::to_string(inv.seconds)+",\"hidden\":"+(o.hidden?"true":"false")+",\"cancelled\":"+(inv.cancelled?"true":"false")+",\"errors\":"+std::to_string(inv.errors)+",\"skipped\":"+std::to_string(inv.skipped)+",\"hiddenSkipped\":"+std::to_string(inv.hiddenSkipped)+",\"engines\":[");
   for(size_t i=0;i<inv.engines.size();i++){if(i)writeAll(f,",");writeAll(f,js(inv.engines[i]));}writeAll(f,"],\"notes\":[");
   for(size_t i=0;i<inv.notes.size();i++){if(i)writeAll(f,",");writeAll(f,js(inv.notes[i]));}writeAll(f,"],\"nodes\":[");
   std::string buffer;buffer.reserve(1024*1024);
   for(size_t i=0;i<inv.nodes.size();i++){
    const auto&n=inv.nodes[i];if(i)buffer+=',';
    buffer+='['+std::to_string(n.parent)+','+json(n.name)+','+(n.dir?"true":"false")+',';
-   // Directories retain known subtotal even when their completeness flag is false.
-   buffer+=(!n.dir&&!n.known)?"null":'"'+std::to_string(n.bytes)+'"';buffer+=',';
+   const bool hasSize = n.dir ? n.hasSubtotal : n.known;
+   buffer+=hasSize?'"'+std::to_string(n.bytes)+'"':"null";buffer+=',';
    buffer+=n.created?json(timestamp(n.created)):"null";buffer+=',';buffer+=n.modified?json(timestamp(n.modified)):"null";
    buffer+=','+std::to_string(n.attrs)+','+js(n.state)+','+std::to_string(n.error)+','+(n.known?"true":"false")+']';
    if(buffer.size()>512*1024){writeAll(f,buffer);buffer.clear();}
@@ -260,7 +306,18 @@ static std::wstring defaultOutput(bool gui){
  const std::wstring exe(dir, length);
  return join(exe.substr(0, exe.find_last_of(L'\\')), reportName(L"DiskInventory-"));
 }
-static DWORD WINAPI scanThread(void*){try{Inventory inv=scan(activeOptions);lastOutput=saveReport(inv,activeOptions,true);lastFailure.clear();}catch(const std::exception&e){lastFailure=e.what();}running=false;PostMessageW(mainWindow,WM_APP+1,0,0);return 0;}
+static DWORD WINAPI scanThread(void*){
+ bool partial=false;
+ try{
+  Inventory inv=scan(activeOptions);
+  partial=inv.cancelled;
+  lastOutput=saveReport(inv,activeOptions,true);
+  lastFailure.clear();
+ }catch(const std::exception& e){lastFailure=e.what();}
+ phase.store(ScanPhase::finished,std::memory_order_release);
+ PostMessageW(mainWindow,WM_APP+1,partial,0);
+ return 0;
+}
 static HWND control(const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
  HWND child = CreateWindowExW(wcscmp(cls, L"EDIT") == 0 ? WS_EX_CLIENTEDGE : 0,
      cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0,
@@ -347,7 +404,43 @@ static void setScanControls(HWND window, bool busy, bool reportAvailable) {
  EnableWindow(cancelButton, busy);
  EnableWindow(openButton, !busy && reportAvailable);
  EnableWindow(GetDlgItem(window, reportFolderId), !busy && reportAvailable);
+ const bool emphasizeOpen=!busy && reportAvailable;
+ SendMessageW(GetDlgItem(window,108),BM_SETSTYLE,emphasizeOpen?BS_PUSHBUTTON:BS_DEFPUSHBUTTON,TRUE);
+ SendMessageW(openButton,BM_SETSTYLE,emphasizeOpen?BS_DEFPUSHBUTTON:BS_PUSHBUTTON,TRUE);
  DragAcceptFiles(window, !busy);
+}
+
+static void showProgress() {
+ const auto current=phase.load();
+ std::wstring text;
+ switch(current){
+  case ScanPhase::reading:
+   text=L"正在读取文件信息，已找到 "+std::to_wstring(progressFiles.load())+
+        L" 个文件、"+std::to_wstring(progressDirs.load())+L" 个文件夹";
+   break;
+  case ScanPhase::stopping:
+   text=L"正在停止读取，随后保存已扫描的记录";
+   break;
+  case ScanPhase::summarizing:
+   text=L"正在统计目录大小";
+   break;
+  case ScanPhase::writing: {
+   const uint64_t tenths=progressBytes.load()/100000;
+   text=L"正在写入报告，已写入 "+std::to_wstring(tenths/10)+L"."+std::to_wstring(tenths%10)+L" MB";
+   break;
+  }
+  case ScanPhase::finished:
+   return;
+ }
+ EnableWindow(cancelButton,current==ScanPhase::reading);
+ text+=L"  ·  已用 "+std::to_wstring((GetTickCount64()-scanStartTick)/1000)+L" 秒";
+ SetWindowTextW(statusText,text.c_str());
+}
+
+static void requestStopReading() {
+ ScanPhase expected=ScanPhase::reading;
+ phase.compare_exchange_strong(expected,ScanPhase::stopping);
+ showProgress();
 }
 
 static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
@@ -413,13 +506,21 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   DragFinish(drop);
   return 0;
  }
- if(msg==WM_TIMER&&running){auto s=L"扫描中："+std::to_wstring(progressFiles.load())+L" 个文件，"+std::to_wstring(progressDirs.load())+L" 个文件夹。取消后仍会保存部分报告。";SetWindowTextW(statusText,s.c_str());return 0;}
+ if((msg==WM_TIMER || msg==WM_APP+2) && running){showProgress();return 0;}
  if(msg == WM_APP + 1) {
+  if(!running || phase.load(std::memory_order_acquire)!=ScanPhase::finished)return 0;
+  running=false;
   setScanControls(h, false, lastFailure.empty());
   if(lastFailure.empty()) {
    const bool alternate = !equalPath(lastOutput, activeOptions.output);
    if(alternate) SetWindowTextW(outEdit, lastOutput.c_str());
-   SetWindowTextW(statusText, ((alternate ? L"无法替换指定文件，已另存：" : L"报告已生成：") + lastOutput).c_str());
+   const std::wstring saved=wp ? L"已保存取消前的部分报告" : L"报告已生成";
+   const auto ms=GetTickCount64()-scanStartTick;
+   const auto elapsed=ms<1000 ? std::to_wstring(ms)+L" 毫秒" :
+      std::to_wstring(ms/1000)+L"."+std::to_wstring(ms/100%10)+L" 秒";
+   SetWindowTextW(statusText,(saved+L"（总耗时 "+elapsed+L"）"+
+       (alternate ? L"，已改名另存：" : L"：")+lastOutput).c_str());
+   if(GetActiveWindow()==h) SetFocus(openButton);
   } else {
    SetWindowTextW(statusText, L"生成失败；详细信息见提示。");
    MessageBoxW(h, wide(lastFailure).c_str(), L"扫描或写入失败", MB_OK | MB_ICONERROR);
@@ -476,11 +577,14 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
      throw std::runtime_error(utf8(L"报告文件名与已有文件夹重名，请点「另存为」换一个文件名。"));
     if(targetAttrs != INVALID_FILE_ATTRIBUTES &&
        MessageBoxW(h, L"输出报告已经存在，是否覆盖？", L"覆盖报告", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
-    cancelScan = false;
+    phase = ScanPhase::reading;
     progressFiles = 0;
     progressDirs = 0;
+    progressBytes = 0;
+    scanStartTick=GetTickCount64();
     running = true;
     setScanControls(h, true, false);
+    showProgress();
     HANDLE worker = CreateThread(nullptr, 0, scanThread, nullptr, 0, nullptr);
     if(!worker) {
      running = false;
@@ -492,7 +596,7 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     MessageBoxW(h, wide(e.what()).c_str(), L"无法开始", MB_OK | MB_ICONERROR);
    }
   }
-  if(id==109){cancelScan=true;SetWindowTextW(statusText,L"正在停止扫描并保存部分报告…");}
+  if(id==109 && running)requestStopReading();
   if(id==110&&!lastOutput.empty())ShellExecuteW(h,L"open",lastOutput.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
   if(id == reportFolderId && !lastOutput.empty()) {
    const auto folder = lastOutput.substr(0, lastOutput.find_last_of(L'\\') + 1);
@@ -501,7 +605,7 @@ static LRESULT CALLBACK windowProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   }
   return 0;
  }
- if(msg==WM_CLOSE){if(running){cancelScan=true;SetWindowTextW(statusText,L"请等待部分报告保存完成后再关闭。");return 0;}DestroyWindow(h);return 0;}
+ if(msg==WM_CLOSE){if(running){requestStopReading();return 0;}DestroyWindow(h);return 0;}
  if(msg==WM_DESTROY){KillTimer(h,1);if(uiFont)DeleteObject(uiFont);PostQuitMessage(0);return 0;}return DefWindowProcW(h,msg,wp,lp);
 }
 static void logLine(const std::wstring&s){HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);if(h&&h!=INVALID_HANDLE_VALUE){DWORD n;auto a=utf8(s+L"\r\n");WriteFile(h,a.data(),(DWORD)a.size(),&n,nullptr);}}

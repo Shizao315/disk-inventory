@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -104,13 +105,48 @@ class ScannerIntegration(unittest.TestCase):
         self.assertEqual(int(records[str(self.hardlink)][3]), 3)
         self.assertEqual(int(records[str(self.root)][3]), self.expected_visible)
         self.assertEqual(records[str(self.root / 'zero')][3], '0')
-        self.assertTrue(records[str(self.root / 'empty')][2])
+        empty = records[str(self.root / 'empty')]
+        self.assertTrue(empty[2])
+        self.assertEqual(empty[3], '0')
+        self.assertTrue(empty[9])
 
     def test_link_is_recorded_without_following(self):
         records = paths(self.visible_data)
         self.assertEqual(records[str(self.junction)][7], 'link_not_followed')
+        self.assertIsNone(records[str(self.junction)][3])
+        self.assertFalse(records[str(self.junction)][9])
         self.assertFalse(any(p.startswith(str(self.junction) + '\\') for p in records))
         self.assertFalse(records[str(self.root)][9])
+
+    def test_inaccessible_directory_preserves_known_subtotal(self):
+        # Deny only listing on a new fixture directory, then restore its inherited ACL.
+        with tempfile.TemporaryDirectory(prefix='permissions-', dir=OUT) as tmp:
+            root = Path(tmp) / 'scan'
+            partial = root / 'partial'
+            blocked = partial / 'blocked'
+            blocked.mkdir(parents=True)
+            (blocked / 'not-counted.bin').write_bytes(b'123')
+            (partial / 'known-empty.bin').touch()
+            (root / 'known.bin').write_bytes(b'abcde')
+            report = Path(tmp) / 'report.html'
+            everyone = '*S-1-1-0'
+            subprocess.run(['icacls', str(blocked), '/deny', everyone + ':(RD)'],
+                           check=True, capture_output=True)
+            try:
+                proc = subprocess.run([str(EXE), '--root', str(root), '--engine', 'directory',
+                                       '--output', str(report)], capture_output=True, timeout=30)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                records = paths(read_report(report))
+                self.assertEqual(records[str(blocked)][7], 'unreadable')
+                self.assertIsNone(records[str(blocked)][3])
+                self.assertFalse(records[str(blocked)][9])
+                self.assertEqual(records[str(partial)][3], '0')
+                self.assertFalse(records[str(partial)][9])
+                self.assertEqual(records[str(root)][3], '5')
+                self.assertFalse(records[str(root)][9])
+            finally:
+                subprocess.run(['icacls', str(blocked), '/remove:d', everyone],
+                               check=True, capture_output=True)
 
     def test_timestamps_unicode_and_long_paths(self):
         import datetime
@@ -266,6 +302,10 @@ class ScannerIntegration(unittest.TestCase):
             self.assertTrue(user.IsWindowEnabled(user.GetDlgItem(window, 110)))
             self.assertTrue(user.IsWindowEnabled(user.GetDlgItem(window, 115)))
             self.assertEqual(len(read_report(report)['nodes']), 1)
+            user.SendMessageW(status_control, 0x0D, len(buffer), ctypes.cast(buffer, ctypes.c_void_p).value)
+            self.assertIn('总耗时', buffer.value)
+            self.assertIn(str(report), buffer.value)
+            self.assertFalse(user.IsWindowEnabled(user.GetDlgItem(window, 109)))
 
             self.assertTrue(KERNEL.SetFileAttributesW(str(report), 1))
             original = report.read_bytes()

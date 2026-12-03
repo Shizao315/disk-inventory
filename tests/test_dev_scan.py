@@ -101,6 +101,8 @@ class SourceScannerTests(unittest.TestCase):
         self.assertEqual(items[str(self.root / 'hard-link.txt')][3], '3')
         self.assertEqual(items[str(self.root)][3], str(5 * 1024**3 + 17 + 3 + 3 + 1024 + 4))
         self.assertEqual(items[str(self.root / 'zero')][3], '0')
+        self.assertEqual(items[str(self.root / 'empty')][3], '0')
+        self.assertTrue(items[str(self.root / 'empty')][9])
         self.assertIn(str(self.long / 'long-file.txt'), items)
         self.assertEqual(items[str(self.root / 'loop')][7], 'link_not_followed')
         self.assertFalse(items[str(self.root)][9])
@@ -134,6 +136,7 @@ class SourceScannerTests(unittest.TestCase):
             result = dev.scan([str(self.root / 'empty')])
         self.assertEqual(result['errors'], 1)
         self.assertEqual(result['nodes'][0][7], 'unreadable')
+        self.assertIsNone(result['nodes'][0][3])
         self.assertFalse(result['nodes'][0][9])
 
     def test_output_conflicts_and_json_html_boundary(self):

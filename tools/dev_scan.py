@@ -178,19 +178,23 @@ def scan(roots: list[str], *, include_hidden: bool = False,
 
     # Parents precede children. Preserve all known subtotals even if some
     # children are unknown or intentionally not followed.
-    totals = [int(n[3]) if n[3] is not None else 0 for n in nodes]
+    totals = [int(n[3]) if not n[2] and n[3] is not None else None for n in nodes]
+    # Remember that the directory itself was enumerated before child errors
+    # propagate. A measured zero subtotal also carries size information.
+    for index, n in enumerate(nodes):
+        if n[2] and n[9]:
+            totals[index] = 0
     for index in range(len(nodes) - 1, -1, -1):
         n = nodes[index]
         if n[2]:
-            n[3] = str(totals[index])
-            if stop.is_set():
-                n[9] = False
+            n[3] = str(totals[index]) if totals[index] is not None else None
         if n[0] >= 0:
-            totals[n[0]] += totals[index]
+            if totals[index] is not None:
+                totals[n[0]] = (totals[n[0]] or 0) + totals[index]
             if not n[9] or n[7] != 'ok':
                 nodes[n[0]][9] = False
     emit()
-    return dict(version=VERSION, started=started, finished=iso(),
+    return dict(version=VERSION, unknownDirectorySizeIsNull=True, started=started, finished=iso(),
                 seconds=time.perf_counter() - begin, hidden=include_hidden,
                 cancelled=stop.is_set(), errors=counters['errors'],
                 skipped=counters['skipped'], hiddenSkipped=counters['hiddenSkipped'],

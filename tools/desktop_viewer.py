@@ -67,6 +67,7 @@ def directory_snapshot(directory, hidden, excluded=()):
                     n = scanner.node(-1, entry.name, is_dir, info)
                     if is_dir:
                         n[7] = 'link_not_followed' if scanner.directory_link(info) else 'enumeration_incomplete'
+                        n[3] = None
                         n[9] = False
                 except OSError as error:
                     # Preserve the entry with unknown metadata. The name was

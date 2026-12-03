@@ -6,7 +6,7 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
  const out=reportIndex<0?path.join(root,'test-output'):path.resolve(process.argv[reportIndex+1]);
  const browser=await chromium.launch({channel:'msedge',headless:true});
  try{
-  const page=await browser.newPage({viewport:{width:1600,height:1000}}),errors=[],external=[];
+  const page=await browser.newPage({viewport:{width:1366,height:768}}),errors=[],external=[];
   page.on('pageerror',e=>errors.push(e.message));
   page.on('request',r=>{if(/^https?:/.test(r.url()))external.push(r.url());});
   let report=path.join(out,'scan-visible.html');
@@ -15,13 +15,54 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
   await page.goto(pathToFileURL(report).href);
   await page.waitForFunction(()=>document.getElementById('loading').hidden);
   const sourceVersion=await page.locator('#scan-data').evaluate(el=>JSON.parse(el.textContent).version);
-  const viewportLayout=await page.locator('#size-vport').evaluate(el=>({width:el.clientWidth,scrollWidth:el.scrollWidth,bar:getComputedStyle(el,'::-webkit-scrollbar').width,panel:document.getElementById('ranking').clientWidth}));
-  assert.equal(viewportLayout.bar,'24px');assert(viewportLayout.width<viewportLayout.panel);assert(viewportLayout.scrollWidth>viewportLayout.width);
+  for(const prefix of ['size','folder']){
+   const viewport=page.locator('#'+prefix+'-vport');
+   const metrics=await viewport.evaluate(el=>({
+    left:el.getBoundingClientRect().left+el.clientLeft,width:el.clientWidth,
+    scrollWidth:el.scrollWidth,scrollLeft:el.scrollLeft,bar:getComputedStyle(el,'::-webkit-scrollbar').width
+   }));
+   assert.equal(metrics.bar,'24px');
+   assert.equal(metrics.scrollLeft,0);
+   assert(metrics.scrollWidth<=metrics.width+1,prefix+' list overflows the split panel');
+   const row=viewport.locator('.row:not(.directory)').first();
+   for(const item of [row.locator('.filename'),row.locator('.parent-path'),row.locator('.size'),
+                      row.getByRole('button',{name:'复制类型'}),row.locator('.reveal')]){
+    const bounds=await item.boundingBox();
+    assert(bounds && bounds.width>0 && bounds.x>=metrics.left-1 && bounds.x+bounds.width<=metrics.left+metrics.width+1,
+           prefix+' split cell is outside the visible table');
+   }
+   if(prefix==='size'){
+    const name=await row.locator('.filename').boundingBox();
+    const parentDir=await row.locator('.parent-path').boundingBox();
+    assert(parentDir.y>=name.y+name.height-1,'Parent directory should appear on the second line');
+    const locate=await row.locator('.locate').boundingBox();
+    assert(locate && locate.x>=metrics.left-1 && locate.x+locate.width<=metrics.left+metrics.width+1,
+           'Locate action requires horizontal scrolling');
+   }
+  }
   await page.evaluate(()=>{window.copied=[];window.revealed=[];window.diskInventoryHost={copyText:(text,callback)=>{window.copied.push(text);callback(true);},revealPath:(text,callback)=>{window.revealed.push(text);callback(true);},directorySelected:()=>{}};});
   await page.locator('#size-vrows .filename').first().click();
   assert.equal(await page.evaluate(()=>window.copied.at(-1)),'large-sparse.bin');
-  await page.locator('#size-vrows .path').first().click();
+  await page.locator('#size-vrows .parent-path').first().click();
   assert((await page.evaluate(()=>window.copied.at(-1))).endsWith('large-sparse.bin'));
+  assert(await page.locator('#size-copy').isEnabled());
+  for(const term of ['zero','no-match-disk-inventory-abcdef']){
+   const previousPath=await page.locator('#size-selection').innerText();
+   await page.locator('#filter').fill(term);
+   await page.locator('#run-search').click();
+   assert.equal(await page.locator('#size-vrows .row').count(),term==='zero'?1:0);
+   assert(await page.locator('#size-copy').isDisabled(),'A filtered-out selection is still copyable');
+   assert.notEqual(await page.locator('#size-selection').innerText(),previousPath);
+   const copyCount=await page.evaluate(()=>window.copied.length);
+   await page.locator('#size-copy').evaluate(el=>el.click());
+   assert.equal(await page.evaluate(()=>window.copied.length),copyCount);
+   if(term==='zero'){
+    await page.locator('#size-vrows .filename').click();
+    assert(await page.locator('#size-copy').isEnabled());
+   }
+  }
+  await page.locator('#clear-filter').click();
+  await page.getByRole('button',{name:'双栏',exact:true}).click();
   await page.locator('#size-vrows .reveal').first().click();
   assert((await page.evaluate(()=>window.revealed.at(-1))).endsWith('large-sparse.bin'));
   await page.evaluate(()=>{delete window.diskInventoryHost;});
@@ -93,6 +134,7 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
   await page.evaluate(()=>window.diskInventory.applyDirectorySnapshot({directory:'C:\\Synthetic',error:null,entries:[[-1,'item-0.bin',false,'90000',null,null,0,'ok',0,true],[-1,'new.bin',false,'7',null,null,0,'ok',0,true]]}));
   assert.equal(await page.locator('#file-count').innerText(),'2');
   assert.equal(await page.locator('#size-vrows .filename').first().innerText(),'item-0.bin');
+  assert(await page.locator('#size-copy').isDisabled());
   assert.equal(await page.locator('#scan-data').textContent(),rawBefore);
   await page.evaluate(()=>window.diskInventory.applyDirectorySnapshot({directory:'C:\\Synthetic',error:'Access denied',entries:[]}));
   assert.equal(await page.locator('#file-count').innerText(),'2');
@@ -105,21 +147,32 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
   // A large folder made of many tiny files must stay large even when the
   // large-file filter matches nothing. Parent totals include deep descendants.
   const MiB=1024*1024,smallTotal=6000*1024,mixedTotal=20*MiB+2048+512;
-  const folderNodes=[[-1,'C:\\Folder Rank',true,String(smallTotal+mixedTotal),null,null,16,'ok',0,false],[0,'ManySmall',true,String(smallTotal),null,null,16,'ok',0,true],[0,'Mixed',true,String(mixedTotal),null,null,16,'ok',0,true],[2,'Deep',true,String(20*MiB+2048),null,null,16,'ok',0,true],[0,'Unreadable',true,'0',null,null,16,'unreadable',5,false]];
+  const folderNodes=[[-1,'C:\\Folder Rank',true,String(smallTotal+mixedTotal+37),null,null,16,'ok',0,false],[0,'ManySmall',true,String(smallTotal),null,null,16,'ok',0,true],[0,'Mixed',true,String(mixedTotal),null,null,16,'ok',0,true],[2,'Deep',true,String(20*MiB+2048),null,null,16,'ok',0,true],
+   // Earlier native reports could mark unreadable leaves complete.
+   [0,'Unreadable',true,'0',null,null,16,'unreadable',5,true],
+   [0,'Empty',true,'0',null,null,16,'ok',0,true],
+   [0,'Partial',true,'37',null,null,16,'enumeration_incomplete',5,false],
+   [6,'known-entry.bin',false,'37',null,null,0,'ok',0,true]];
   for(let i=0;i<6000;i++)folderNodes.push([1,'small-'+i+'.bin',false,'1024',null,null,0,'ok',0,true]);
   folderNodes.push([3,'keep-big.bin',false,String(20*MiB),null,null,0,'ok',0,true],[3,'tiny.txt',false,'2048',null,null,0,'ok',0,true],[2,'keep-note.txt',false,'512',null,null,0,'ok',0,true]);
   const folderPayload={...payload,version:'folder-ranking-test',errors:1,nodes:folderNodes};
   const foldersReport=path.join(out,'synthetic-folder-ranking.html');fs.writeFileSync(foldersReport,template.replace('<!--DISK_DATA-->',()=>JSON.stringify(folderPayload)));
   await page.goto(pathToFileURL(foldersReport).href);await page.waitForFunction(()=>document.getElementById('loading').hidden);
   await page.getByRole('button',{name:'目录浏览',exact:true}).click();
-  assert((await page.locator('#folder-scope-count').innerText()).includes('6,003'));
+  assert((await page.locator('#folder-scope-count').innerText()).includes('6,004'));
+  async function checkDirectorySizes(prefix,sizeCell){
+   for(const [id,label] of [[4,'大小未知'],[5,'0 B'],[6,'37 B（已知小计）']]){
+    assert.equal(await page.locator('#'+prefix+'-vrows .row[data-id="'+id+'"] '+sizeCell).innerText(),label);
+   }
+  }
+  await checkDirectorySizes('folder','.size');
   assert((await page.locator('#folder-vrows .row').count())<50);
   await page.locator('#folder-next').click();
   assert((await page.locator('#folder-page').innerText()).includes('5,001'));
   await page.locator('#filter').fill('path:Mixed KEEP *.bin');
   await page.waitForFunction(()=>document.body.dataset.mode==='split');
   assert.deepEqual(await page.locator('#size-vrows .filename').allTextContents(),['keep-big.bin']);
-  assert((await page.locator('#folder-scope-count').innerText()).includes('6,003'));
+  assert((await page.locator('#folder-scope-count').innerText()).includes('6,004'));
   await page.locator('#filter').fill('"C:\\Folder Rank\\Mixed\\Deep\\" ext:TXT');
   await page.locator('#filter').press('Enter');
   assert.equal(await page.locator('body').getAttribute('data-mode'),'search');
@@ -132,6 +185,7 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
   await page.locator('#up').click();await page.locator('#up').click();
   await page.getByRole('button',{name:'文件夹大小排行',exact:true}).click();
   assert.equal(await page.locator('body').getAttribute('data-mode'),'folders');
+  await checkDirectorySizes('dirrank','.total');
   assert.equal(await page.locator('#dirrank-vrows .filename').first().innerText(),'Mixed');
   const mixed=page.locator('#dirrank-vrows .row').filter({has:page.locator('.filename',{hasText:'Mixed'})});
   const many=page.locator('#dirrank-vrows .row').filter({has:page.locator('.filename',{hasText:'ManySmall'})});
@@ -143,7 +197,7 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
   assert.equal(await mixed.getAttribute('data-matched-bytes'),String(20*MiB));
   assert.equal(await many.getAttribute('data-matched-bytes'),'0');
   assert.equal(await many.getAttribute('data-total-bytes'),String(smallTotal));
-  assert((await page.locator('#dirrank-vrows .row').filter({hasText:'Unreadable'}).innerText()).includes('已知小计'));
+  assert.equal(await page.locator('#dirrank-vrows .row[data-id="4"] .total').innerText(),'大小未知');
   await page.locator('#filter').fill('tiny');
   await page.waitForFunction(()=>document.querySelector('#dirrank-vrows .row')?.dataset.matchedBytes==='0');
   assert.equal(await mixed.getAttribute('data-total-bytes'),String(mixedTotal));
@@ -154,8 +208,11 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
   assert((await page.locator('#directory-scope-path').innerText()).endsWith('Mixed'));
   await page.locator('#directory-up').click();
   await page.locator('#directory-scope').selectOption('all');
+  await page.locator('#dirrank-vrows .row[data-id="1"]').evaluate(row=>row.click());
+  assert(await page.locator('#dirrank-copy').isEnabled());
   await page.locator('#directory-depth').fill('2');
   assert.equal(await page.locator('#dirrank-vrows .row').count(),1);
+  assert(await page.locator('#dirrank-copy').isDisabled());
   assert.equal(await page.locator('#dirrank-vrows .filename').innerText(),'Deep');
   assert((await page.locator('#directory-summary').innerText()).includes('不可直接相加'));
   await page.locator('#directory-depth').fill('');
@@ -170,7 +227,7 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{pathToFile
   assert.equal(await mixed.getAttribute('data-file-count'),'2');
   assert.equal(await page.locator('#dirrank-vrows .filename').first().innerText(),'ManySmall');
   assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
-  fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify({status:'PASS',scope:replay?'final HTML template replay with earlier real scan data':sourceVersion.includes('dev-python')?'Python source scanner-generated report':'native executable-generated report',source_version:sourceVersion,template_sha256:require('crypto').createHash('sha256').update(template).digest('hex'),browser:await browser.version(),externalRequests:external.length,pageErrors:errors,checks:['size numeric order','mode switching','locate directory','folder navigation/back/forward','global file search by name, path, extension, wildcard and combined terms','unfiltered recursive directory browsing and direct-only toggle','locate selected row beyond the first page','file details/local URL','12001-record virtualization and full pagination','click to copy','native reveal bridge/offline fallback','24px scrollbars and reachable vertical scrolling','session deletion/addition/metadata and immutable report','failed/stale refresh preserves records','recursive folder ranking and 6000 small files','separate filtered file sum and unchanged folder total','folder drilldown/depth/overlap/partial markers','folder aggregates refresh after confirmed deletion']},null,2));
+  fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify({status:'PASS',scope:replay?'final HTML template replay with earlier real scan data':sourceVersion.includes('dev-python')?'Python source scanner-generated report':'native executable-generated report',source_version:sourceVersion,template_sha256:require('crypto').createHash('sha256').update(template).digest('hex'),browser:await browser.version(),externalRequests:external.length,pageErrors:errors,checks:['size numeric order','mode switching','locate directory','folder navigation/back/forward','global file search by name, path, extension, wildcard and combined terms','unfiltered recursive directory browsing and direct-only toggle','locate selected row beyond the first page','file details/local URL','12001-record virtualization and full pagination','click to copy','selection invalidation on filtering and deletion','1366px split layout with visible parent directory and locate action','known empty, unknown and partial directory sizes','native reveal bridge/offline fallback','24px scrollbars and reachable vertical scrolling','session deletion/addition/metadata and immutable report','failed/stale refresh preserves records','recursive folder ranking and 6000 small files','separate filtered file sum and unchanged folder total','folder drilldown/depth/overlap/partial markers','folder aggregates refresh after confirmed deletion']},null,2));
   console.log('Browser report checks: PASS');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
